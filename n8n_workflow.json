@@ -1,0 +1,189 @@
+{
+  "name": "YouTube Auto Summarizer",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "youtube-summary",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "language": "python",
+        "pythonCode": "import re\n\nitems = _input.all()\nraw_input = items[0].json.get(\"youtube_url\", \"\").strip()\n\nif not raw_input:\n    return [{\"json\": {\"success\": False, \"error\": \"youtube_url이 제공되지 않았습니다.\"}}]\n\nPATTERNS = [\n    r\"(?:youtube\\.com/watch\\?.*v=)([a-zA-Z0-9_-]{11})\",\n    r\"(?:youtu\\.be/)([a-zA-Z0-9_-]{11})\",\n    r\"(?:youtube\\.com/shorts/)([a-zA-Z0-9_-]{11})\",\n    r\"(?:youtube\\.com/embed/)([a-zA-Z0-9_-]{11})\",\n    r\"(?:youtube\\.com/live/)([a-zA-Z0-9_-]{11})\",\n]\n\nvideo_id = None\nfor pattern in PATTERNS:\n    match = re.search(pattern, raw_input)\n    if match:\n        video_id = match.group(1)\n        break\n\nif video_id is None:\n    if re.fullmatch(r\"[a-zA-Z0-9_-]{11}\", raw_input):\n        video_id = raw_input\n\nif video_id is None:\n    return [{\"json\": {\"success\": False, \"error\": f\"유효한 YouTube URL을 인식할 수 없습니다: {raw_input}\"}}]\n\nreturn [{\"json\": {\"success\": True, \"video_id\": video_id, \"source_url\": raw_input}}]"
+      },
+      "id": "node-url-parser",
+      "name": "URL Parser",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "language": "python",
+        "pythonCode": "from youtube_transcript_api import YouTubeTranscriptApi\nfrom youtube_transcript_api._errors import (\n    TranscriptsDisabled, NoTranscriptFound,\n    VideoUnavailable, NoTranscriptAvailable,\n)\n\nitems = _input.all()\nprev = items[0].json\n\nif not prev.get(\"success\", False):\n    return [{\"json\": prev}]\n\nvideo_id = prev.get(\"video_id\", \"\")\n\ntry:\n    transcript_list = YouTubeTranscriptApi.list_transcripts(video_id)\n    transcript = None\n\n    try:\n        transcript = transcript_list.find_transcript([\"ko\"])\n    except NoTranscriptFound:\n        pass\n\n    if transcript is None:\n        try:\n            transcript = transcript_list.find_generated_transcript([\"ko\"])\n        except NoTranscriptFound:\n            pass\n\n    if transcript is None:\n        try:\n            en_transcript = transcript_list.find_transcript([\"en\"])\n            transcript = en_transcript.translate(\"ko\")\n        except (NoTranscriptFound, Exception):\n            pass\n\n    if transcript is None:\n        return [{\"json\": {\"success\": False, \"video_id\": video_id, \"error\": \"한국어 자막을 찾을 수 없고, 영어→한국어 번역도 불가능합니다.\"}}]\n\n    fetched = transcript.fetch()\n    full_text = \" \".join(entry[\"text\"] for entry in fetched)\n\n    return [{\"json\": {\"success\": True, \"video_id\": video_id, \"language\": transcript.language_code, \"is_generated\": transcript.is_generated, \"text\": full_text, \"segment_count\": len(fetched)}}]\n\nexcept TranscriptsDisabled:\n    return [{\"json\": {\"success\": False, \"video_id\": video_id, \"error\": \"자막 기능이 비활성화된 영상입니다.\"}}]\nexcept VideoUnavailable:\n    return [{\"json\": {\"success\": False, \"video_id\": video_id, \"error\": \"영상을 찾을 수 없습니다.\"}}]\nexcept NoTranscriptAvailable:\n    return [{\"json\": {\"success\": False, \"video_id\": video_id, \"error\": \"사용 가능한 자막이 없습니다.\"}}]\nexcept Exception as e:\n    return [{\"json\": {\"success\": False, \"video_id\": video_id, \"error\": f\"오류: {str(e)}\"}}]"
+      },
+      "id": "node-subtitle",
+      "name": "Subtitle Extractor",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "language": "python",
+        "pythonCode": "import json\n\nitems = _input.all()\nprev = items[0].json\n\nif not prev.get(\"success\", False):\n    return [{\"json\": prev}]\n\nsubtitle_text = prev.get(\"text\", \"\")\nvideo_id = prev.get(\"video_id\", \"\")\n\nif not subtitle_text:\n    return [{\"json\": {\"success\": False, \"video_id\": video_id, \"error\": \"요약할 자막 텍스트가 비어 있습니다.\"}}]\n\nMAX_CHARS = 12000\ntruncated = len(subtitle_text) > MAX_CHARS\nif truncated:\n    subtitle_text = subtitle_text[:MAX_CHARS]\n\nsystem_prompt = \"\"\"당신은 유튜브 영상 요약 전문가입니다.\n주어진 자막 텍스트를 분석하여 아래 형식으로 한국어 요약을 작성하세요.\n\n## 출력 형식\n\n### 한줄 요약\n(영상 핵심 내용을 1문장으로)\n\n### 핵심 키워드\n(쉼표로 구분, 5개 이내)\n\n### 주요 내용\n(번호 매긴 핵심 포인트 3~7개)\n\n### 상세 요약\n(2~3 문단으로 상세 요약)\n\n## 규칙\n- 반드시 한국어로 작성\n- 자막 특성상 구어체가 포함될 수 있으니, 문어체로 정리\n- 불필요한 반복이나 추임새는 제거\n- 핵심 정보 위주로 구조화\"\"\"\n\nuser_prompt = f\"다음 유튜브 영상 자막을 요약해 주세요:\\n\\n{subtitle_text}\"\n\nopenai_payload = {\n    \"model\": \"gpt-4o\",\n    \"messages\": [\n        {\"role\": \"system\", \"content\": system_prompt},\n        {\"role\": \"user\", \"content\": user_prompt},\n    ],\n    \"temperature\": 0.3,\n    \"max_tokens\": 2000,\n}\n\nreturn [{\"json\": {\"success\": True, \"video_id\": video_id, \"truncated\": truncated, \"original_length\": len(prev.get(\"text\", \"\")), \"openai_payload\": openai_payload}}]"
+      },
+      "id": "node-summarizer",
+      "name": "LLM Summarizer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($input.item.json.openai_payload) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "node-openai-request",
+      "name": "OpenAI API Call",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "language": "python",
+        "pythonCode": "import json\nfrom datetime import datetime\n\nitems = _input.all()\nprev = items[0].json\n\ntry:\n    choices = prev.get(\"choices\", [])\n    if choices:\n        summary_text = choices[0].get(\"message\", {}).get(\"content\", \"\")\n    else:\n        summary_text = prev.get(\"text\", prev.get(\"content\", \"\"))\n\n    if not summary_text:\n        return [{\"json\": {\"success\": False, \"error\": \"LLM 응답에서 요약 텍스트를 추출할 수 없습니다.\"}}]\n\n    usage = prev.get(\"usage\", {})\n    video_id = prev.get(\"video_id\", \"unknown\")\n\n    result = {\n        \"success\": True,\n        \"video_id\": video_id,\n        \"video_url\": f\"https://www.youtube.com/watch?v={video_id}\",\n        \"summary\": summary_text,\n        \"created_at\": datetime.utcnow().isoformat() + \"Z\",\n        \"model\": prev.get(\"model\", \"gpt-4o\"),\n    }\n\n    if usage:\n        result[\"token_usage\"] = {\n            \"prompt_tokens\": usage.get(\"prompt_tokens\", 0),\n            \"completion_tokens\": usage.get(\"completion_tokens\", 0),\n            \"total_tokens\": usage.get(\"total_tokens\", 0),\n        }\n\n    return [{\"json\": result}]\n\nexcept Exception as e:\n    return [{\"json\": {\"success\": False, \"error\": f\"결과 포맷팅 중 오류: {str(e)}\"}}]"
+      },
+      "id": "node-formatter",
+      "name": "Result Formatter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 300]
+    },
+    {
+      "parameters": {
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-response",
+      "name": "Webhook Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1520, 300]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "URL Parser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "URL Parser": {
+      "main": [
+        [
+          {
+            "node": "Subtitle Extractor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Subtitle Extractor": {
+      "main": [
+        [
+          {
+            "node": "LLM Summarizer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Summarizer": {
+      "main": [
+        [
+          {
+            "node": "OpenAI API Call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI API Call": {
+      "main": [
+        [
+          {
+            "node": "Result Formatter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result Formatter": {
+      "main": [
+        [
+          {
+            "node": "Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "YouTube",
+      "id": "tag-yt"
+    },
+    {
+      "name": "Automation",
+      "id": "tag-auto"
+    }
+  ]
+}
